@@ -1,5 +1,5 @@
 from datetime import datetime
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class EventCreate(BaseModel):
@@ -10,4 +10,8 @@ class EventCreate(BaseModel):
 
 class SeatCreate(BaseModel):
     seat_number: str
-    price: int
+    price: int = Field(gt=0, description="Price must be greater than 0")
+
+class BookingCreate(BaseModel):
+    customer_email: str
+    seat_ids: list[int] = Field(min_length = 1, description="At least one seat must be selected")
