@@ -3,7 +3,7 @@ from ticketing_api.webhooks import verified_body
 import hashlib
 import secrets
 from datetime import datetime, timezone, timedelta
-from ticketing_api.holds import HOLD_SECONDS, hold_seats
+from ticketing_api.holds import HOLD_SECONDS, hold_seats, held_by_other
 from fastapi import Depends, FastAPI, HTTPException, Header
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -190,13 +190,13 @@ def payment_webhook(
 ):
     payload = json.loads(raw)
 
-    # 2. Ignore events we don't care about
+    # Ignore events we don't care about
     if payload.get("event") != "charge.success":
         return {"received": True}
 
     data = payload["data"]
 
-    # 3. Get the payment by reference with a row-level lock
+    # Get the payment by reference with a row-level lock
     payment = session.scalar(
         select(Payment)
         .where(Payment.reference == data["reference"])
@@ -205,11 +205,15 @@ def payment_webhook(
     if payment is None:
         raise HTTPException(status_code=404, detail="Payment not found")
 
-    # 4. Verify the amount matches what we expect
+    # Verify the amount matches what we expect
     if data["amount"] != payment.amount:
         raise HTTPException(status_code=400, detail="Payment amount mismatch")
 
-    # 5. Lock the booking, then lock its seats in a consistent order
+    # Case A: Same webhook message arrived twice — do nothing
+    if payment.status != "PENDING":
+        return {"received": True}
+
+    # Lock the booking, then lock its seats in a consistent order
     booking = session.get(Booking, payment.booking_id, with_for_update=True)
     seat_ids = select(BookingSeat.seat_id).where(BookingSeat.booking_id == booking.id)
     seats = session.scalars(
@@ -219,12 +223,21 @@ def payment_webhook(
         .with_for_update()
     ).all()
 
-    # 6. Update payment, booking, and all seats
+    # Cases B & C: Already confirmed, seat already booked, or someone else holds it
+    if (
+        booking.status != "PENDING"
+        or any(seat.status != "AVAILABLE" for seat in seats)
+        or held_by_other([seat.id for seat in seats], booking.hold_token_hash)
+    ):
+        payment.status = "REFUND_NEEDED"
+        session.commit()
+        return {"received": True}
+
+    # Happy path: confirm payment, booking, and seats together
     payment.status = "SUCCESS"
     booking.status = "CONFIRMED"
     for seat in seats:
         seat.status = "BOOKED"
 
-    # 7. Commit once so all changes succeed or fail together
     session.commit()
     return {"received": True}
