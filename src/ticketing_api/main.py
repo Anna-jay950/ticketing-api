@@ -1,12 +1,14 @@
-import time
-from datetime import datetime, timezone
+import hashlib
+import secrets
+from datetime import datetime, timezone, timedelta
+from ticketing_api.holds import HOLD_SECONDS, hold_seats
 from fastapi import Depends, FastAPI, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ticketing_api import models
 from ticketing_api.database import Base, engine, get_session
 from ticketing_api.models import Booking, BookingSeat, Event, Seat
-from schemas import BookingCreate, EventCreate, SeatCreate
+from ticketing_api.schemas import BookingCreate, EventCreate, SeatCreate
 from sqlalchemy.exc import IntegrityError
 
 app = FastAPI()
@@ -95,23 +97,38 @@ def create_booking(
             status_code=409, detail="One or more seats are already booked"
         )
 
-    time.sleep(10)
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode()).hexdigest()
+    expires_at = datetime.now(timezone.utc) + timedelta(seconds=HOLD_SECONDS)
+
+    if not hold_seats([seat.id for seat in seats], token):
+        raise HTTPException(
+            status_code=409, detail="One or more seats are on hold"
+        )
 
     total_amount = sum(seat.price for seat in seats)
     booking = Booking(
         event_id=event_id,
         customer_email=data.customer_email,
         total_amount=total_amount,
-        status="CONFIRMED",
+        status="PENDING",
+        hold_token_hash=token_hash,
+        expires_at=expires_at
     )
 
     session.add(booking)
     session.flush()
 
     for seat in seats:
-        seat.status = "BOOKED"
         session.add(BookingSeat(booking_id=booking.id, seat_id=seat.id))
 
     session.commit()
     session.refresh(booking)
-    return booking
+
+    return {
+        "booking_id": booking.id,
+        "status": booking.status,
+        "total_amount": booking.total_amount,
+        "expires_at": booking.expires_at,
+        "hold_token": token,
+    }
