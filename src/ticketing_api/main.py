@@ -241,3 +241,24 @@ def payment_webhook(
 
     session.commit()
     return {"received": True}
+
+@app.get("/bookings/{booking_id}")
+def get_booking(
+    booking_id: int,
+    hold_token: str = Header(..., alias="X-Hold-Token"),
+    session: Session = Depends(get_session),
+):
+    booking = session.get(Booking, booking_id)
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    token_hash = hashlib.sha256(hold_token.encode()).hexdigest()
+    if not booking.hold_token_hash or token_hash != booking.hold_token_hash:
+        raise HTTPException(status_code=403, detail="Invalid hold token")
+
+    return {
+        "booking_id": booking.id,
+        "status": booking.status,
+        "total_amount": booking.total_amount,
+        "expires_at": booking.expires_at,
+    }
