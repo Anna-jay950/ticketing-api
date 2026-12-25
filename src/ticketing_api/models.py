@@ -55,3 +55,21 @@ class BookingSeat(Base):
     seat_id: Mapped[int] = mapped_column(
         ForeignKey("seats.id"), primary_key=True
     )
+
+class Payment(Base):
+    __tablename__ = "payments"
+    __table_args__ = (
+        UniqueConstraint(
+            "booking_id", "idempotency_key", name="uq_payments_booking_idempotency"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    booking_id: Mapped[int] = mapped_column(ForeignKey("bookings.id"))
+    reference: Mapped[str] = mapped_column(unique=True)
+    idempotency_key: Mapped[str]
+    amount: Mapped[int]
+    status: Mapped[str] = mapped_column(server_default="PENDING")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now()
+    )

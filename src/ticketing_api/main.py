@@ -1,13 +1,15 @@
+import json
+from ticketing_api.webhooks import verified_body
 import hashlib
 import secrets
 from datetime import datetime, timezone, timedelta
 from ticketing_api.holds import HOLD_SECONDS, hold_seats
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Header
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from ticketing_api import models
 from ticketing_api.database import Base, engine, get_session
-from ticketing_api.models import Booking, BookingSeat, Event, Seat
+from ticketing_api.models import Booking, BookingSeat, Event, Seat, Payment
 from ticketing_api.schemas import BookingCreate, EventCreate, SeatCreate
 from sqlalchemy.exc import IntegrityError
 
@@ -132,3 +134,97 @@ def create_booking(
         "expires_at": booking.expires_at,
         "hold_token": token,
     }
+
+@app.post("/bookings/{booking_id}/payments", status_code=201)
+def create_payment(
+    booking_id: int,
+    hold_token: str = Header(..., alias="X-Hold-Token"),
+    idempotency_key: str = Header(..., alias="Idempotency-Key"),
+    session: Session = Depends(get_session),
+):
+    # 1. Get the booking with the row-level lock
+    booking = session.get(Booking, booking_id, with_for_update=True)
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    # 2. Hash hold_token and compare against booking.hold_token_hash
+    token_hash = hashlib.sha256(hold_token.encode()).hexdigest()
+    if not booking.hold_token_hash or token_hash != booking.hold_token_hash:
+        raise HTTPException(status_code=403, detail="Invalid hold token")
+
+    # 3. Check if a payment already exists for this booking + idempotency_key
+    existing_payment = session.scalar(
+        select(Payment).where(
+            Payment.booking_id == booking_id,
+            Payment.idempotency_key == idempotency_key,
+        )
+    )
+    if existing_payment is not None:
+        return existing_payment
+
+    # 4. Reject if booking isn't PENDING or hold has expired
+    if booking.status != "PENDING" or (
+        booking.expires_at is not None
+        and booking.expires_at <= datetime.now(timezone.utc)
+    ):
+        raise HTTPException(
+            status_code=409, detail="Booking is no longer pending or hold expired"
+        )
+
+    # 5. Create, save, and return the payment
+    payment = Payment(
+        booking_id=booking_id,
+        reference=f"pay_{secrets.token_hex(8)}",
+        idempotency_key=idempotency_key,
+        amount=booking.total_amount,
+    )
+    session.add(payment)
+    session.commit()
+    session.refresh(payment)
+    return payment
+
+@app.post("/webhooks/payments")
+def payment_webhook(
+    raw: bytes = Depends(verified_body),
+    session: Session = Depends(get_session),
+):
+    payload = json.loads(raw)
+
+    # 2. Ignore events we don't care about
+    if payload.get("event") != "charge.success":
+        return {"received": True}
+
+    data = payload["data"]
+
+    # 3. Get the payment by reference with a row-level lock
+    payment = session.scalar(
+        select(Payment)
+        .where(Payment.reference == data["reference"])
+        .with_for_update()
+    )
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment not found")
+
+    # 4. Verify the amount matches what we expect
+    if data["amount"] != payment.amount:
+        raise HTTPException(status_code=400, detail="Payment amount mismatch")
+
+    # 5. Lock the booking, then lock its seats in a consistent order
+    booking = session.get(Booking, payment.booking_id, with_for_update=True)
+    seat_ids = select(BookingSeat.seat_id).where(BookingSeat.booking_id == booking.id)
+    seats = session.scalars(
+        select(Seat)
+        .where(Seat.id.in_(seat_ids))
+        .order_by(Seat.id)
+        .with_for_update()
+    ).all()
+
+    # 6. Update payment, booking, and all seats
+    payment.status = "SUCCESS"
+    booking.status = "CONFIRMED"
+    for seat in seats:
+        seat.status = "BOOKED"
+
+    # 7. Commit once so all changes succeed or fail together
+    session.commit()
+    return {"received": True}
