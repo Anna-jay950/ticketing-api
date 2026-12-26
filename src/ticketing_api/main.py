@@ -1,3 +1,4 @@
+from ticketing_api.admin import admin_only
 from ticketing_api.errors import add_error_handlers
 import json
 from ticketing_api.webhooks import verified_body
@@ -31,7 +32,7 @@ def list_events(session: Session = Depends(get_session)):
     return session.scalars(select(Event)).all()
 
 
-@app.post("/events", status_code=201)
+@app.post("/events", status_code=201, dependencies=[Depends(admin_only)])
 def create_event(data: EventCreate, session: Session = Depends(get_session)):
     event = Event(**data.model_dump())
     session.add(event)
@@ -40,7 +41,7 @@ def create_event(data: EventCreate, session: Session = Depends(get_session)):
     return event
 
 
-@app.post("/events/{event_id}/seats", status_code=201)
+@app.post("/events/{event_id}/seats", status_code=201, dependencies=[Depends(admin_only)])
 def create_seat(
     event_id: int, data: SeatCreate, session: Session = Depends(get_session)
 ):
