@@ -16,7 +16,7 @@ async def verified_body(
 ) -> bytes:
     raw = await request.body()
     expected = hmac.new(WEBHOOK_SECRET.encode(), raw, hashlib.sha512).hexdigest()
-    if not hmac.compare_digest(expected, signature):
+    if not hmac.compare_digest(expected.encode(), signature.encode()):
         logger.warning(
             "webhook_rejected",
             extra={"details": {"reason": "invalid_signature"}},
