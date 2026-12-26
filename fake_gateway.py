@@ -13,7 +13,7 @@ URL = "http://127.0.0.1:8000/webhooks/payments"
 body = json.dumps(
     {
         "event": "charge.success",
-        "data": {"reference": "pay_replace_with_real_ref", "amount": 15000},
+        "data": {"reference": "pay_61e30b673b47552d", "amount": 1940},
     }
 ).encode()
 

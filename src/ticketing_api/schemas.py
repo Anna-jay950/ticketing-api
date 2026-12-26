@@ -14,4 +14,4 @@ class SeatCreate(BaseModel):
 
 class BookingCreate(BaseModel):
     customer_email: str
-    seat_ids: list[int] = Field(min_length = 1, description="At least one seat must be selected")
+    seat_ids: list[int] = Field(min_length = 1, max_length=6, description="At least one seat must be selected")

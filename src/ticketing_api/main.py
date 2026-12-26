@@ -1,3 +1,4 @@
+from ticketing_api.errors import add_error_handlers
 import json
 from ticketing_api.webhooks import verified_body
 import hashlib
@@ -12,8 +13,10 @@ from ticketing_api.database import Base, engine, get_session
 from ticketing_api.models import Booking, BookingSeat, Event, Seat, Payment
 from ticketing_api.schemas import BookingCreate, EventCreate, SeatCreate
 from sqlalchemy.exc import IntegrityError
+from ticketing_api.logging_setup import logger
 
 app = FastAPI()
+add_error_handlers(app)
 
 Base.metadata.create_all(engine)
 
@@ -95,6 +98,16 @@ def create_booking(
         raise HTTPException(status_code=404, detail="One or more seats not found")
 
     if any(seat.status != "AVAILABLE" for seat in seats):
+        logger.warning(
+            "booking_refused",
+            extra={
+                "details": {
+                    "event_id": event_id,
+                    "seat_ids": data.seat_ids,
+                    "reason": "seat_already_booked",
+                }
+            },
+        )
         raise HTTPException(
             status_code=409, detail="One or more seats are already booked"
         )
@@ -104,6 +117,16 @@ def create_booking(
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=HOLD_SECONDS)
 
     if not hold_seats([seat.id for seat in seats], token):
+        logger.warning(
+            "booking_refused",
+            extra={
+                "details": {
+                    "event_id": event_id,
+                    "seat_ids": data.seat_ids,
+                    "reason": "seat_on_hold",
+                }
+            },
+        )
         raise HTTPException(
             status_code=409, detail="One or more seats are on hold"
         )
@@ -126,6 +149,16 @@ def create_booking(
 
     session.commit()
     session.refresh(booking)
+
+    logger.info(
+        "hold_created",
+        extra={
+            "details": {
+                "booking_id": booking.id,
+                "seat_ids": [seat.id for seat in seats],
+            }
+        },
+    )
 
     return {
         "booking_id": booking.id,
@@ -160,6 +193,15 @@ def create_payment(
         )
     )
     if existing_payment is not None:
+        logger.info(
+            "payment_retried",
+            extra={
+                "details": {
+                    "booking_id": booking_id,
+                    "reference": existing_payment.reference,
+                }
+            },
+        )
         return existing_payment
 
     # 4. Reject if booking isn't PENDING or hold has expired
@@ -181,6 +223,16 @@ def create_payment(
     session.add(payment)
     session.commit()
     session.refresh(payment)
+
+    logger.info(
+        "payment_started",
+        extra={
+            "details": {
+                "booking_id": booking_id,
+                "reference": payment.reference,
+            }
+        },
+    )
     return payment
 
 @app.post("/webhooks/payments")
@@ -211,6 +263,15 @@ def payment_webhook(
 
     # Case A: Same webhook message arrived twice — do nothing
     if payment.status != "PENDING":
+        logger.info(
+            "webhook_duplicate",
+            extra={
+                "details": {
+                    "booking_id": payment.booking_id,
+                    "reference": payment.reference,
+                }
+            },
+        )
         return {"received": True}
 
     # Lock the booking, then lock its seats in a consistent order
@@ -224,13 +285,27 @@ def payment_webhook(
     ).all()
 
     # Cases B & C: Already confirmed, seat already booked, or someone else holds it
-    if (
-        booking.status != "PENDING"
-        or any(seat.status != "AVAILABLE" for seat in seats)
-        or held_by_other([seat.id for seat in seats], booking.hold_token_hash)
-    ):
+    reason = None
+    if booking.status != "PENDING":
+        reason = "booking_already_closed"
+    elif any(seat.status != "AVAILABLE" for seat in seats):
+        reason = "seat_already_booked"
+    elif held_by_other([seat.id for seat in seats], booking.hold_token_hash):
+        reason = "held_by_other"
+
+    if reason:
         payment.status = "REFUND_NEEDED"
         session.commit()
+        logger.warning(
+            "refund_needed",
+            extra={
+                "details": {
+                    "booking_id": booking.id,
+                    "reference": payment.reference,
+                    "reason": reason,
+                }
+            },
+        )
         return {"received": True}
 
     # Happy path: confirm payment, booking, and seats together
@@ -240,6 +315,15 @@ def payment_webhook(
         seat.status = "BOOKED"
 
     session.commit()
+    logger.info(
+        "booking_confirmed",
+        extra={
+            "details": {
+                "booking_id": booking.id,
+                "reference": payment.reference,
+            }
+        },
+    )
     return {"received": True}
 
 @app.get("/bookings/{booking_id}")
