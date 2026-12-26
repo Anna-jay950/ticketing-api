@@ -16,10 +16,11 @@ uv run fastapi dev src/ticketing_api/main.py
 ```
 
 ## 3. How a booking works
-1. **Hold:** The customer books seats and Redis holds them for 5 minutes, returning an `X-Hold-Token`.
-2. **Payment:** The customer starts payment using `X-Hold-Token` and an `Idempotency-Key`.
-3. **Webhook:** The payment company calls `POST /webhooks/payments` with a signed `charge.success` message.
-4. **Confirmed:** The API verifies the message and marks the payment `SUCCESS`, booking `CONFIRMED`, and seats `BOOKED`.
+1. **Setup:** An admin creates the event and its seats using the `X-Admin-Key` header.
+2. **Hold:** The customer books seats and Redis holds them for 5 minutes, returning an `X-Hold-Token`.
+3. **Payment:** The customer starts payment using `X-Hold-Token` and an `Idempotency-Key`.
+4. **Webhook:** The payment company calls `POST /webhooks/payments` with a signed `charge.success` message.
+5. **Confirmed:** The API verifies the message and marks the payment `SUCCESS`, booking `CONFIRMED`, and seats `BOOKED`.
 
 ## 4. Why I built it this way
 - **Why lock the seats, and why always in the same order?** Locking prevents two people from updating the same seat together; sorting by ID prevents deadlocks where Ama locks seat 1 waiting for 2 while Kofi locks 2 waiting for 1.
@@ -39,7 +40,7 @@ Counter({409: 19, 201: 1})
 ```
 
 ## 6. What it doesn't do yet
-- **Simulated payments:** Uses `fake_gateway.py`(mirroring Paystack's HMAC-SHA512 charge.success webhook) instead of a live payment provider.
+- **Simulated payments:** Uses `fake_gateway.py` instead of a live payment provider.
 - **Email notifications:** No automated emails are sent to customers for booking confirmations or updates.
 - **Manual refunds:** Unfulfillable payments are only marked `REFUND_NEEDED` for an admin to send.
 - **No customer login:** Uses guest checkout (email + hold token) since most ticket buyers only visit once.
