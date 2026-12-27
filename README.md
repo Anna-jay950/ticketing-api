@@ -1,48 +1,68 @@
 # Event Ticketing & Seat Reservation API
 
 ## 1. What it is
-This is a backend API for booking tickets to events like cinemas, festivals, and concerts. Only admins can create events and seats, and customers can browse and buy tickets without needing an account (using their email and a temporary hold token). It solves the **double-booking problem**: even if 20, 50, or 100 people try to book the exact same seat at the exact same moment, only one person gets it.
+A backend API for booking tickets to events like cinemas, festivals and concerts. Only admins can create events and seats. Customers buy without an account, using their email and a temporary hold token. It solves the **double-booking problem**: when 20 people try to book the same seat at the same moment, only one gets it.
 
 ## 2. How to run it
-### Prerequisites
-- **Python**
-- **uv** (Python package and project manager)
-- **PostgreSQL** (permanent storage for events, seats, bookings, and payments)
-- **Redis** (temporary 5-minute seat holds)
+You need **Python 3.13**, **uv**, **PostgreSQL** and **Redis**.
 
-**Start:**
-```bash
-uv run fastapi dev src/ticketing_api/main.py
+1. Install the packages: `uv sync`
+2. Create an empty PostgreSQL database.
+3. Create a `.env` file:
+
+```
+DATABASE_URL=your database address
+REDIS_URL=your Redis address
+WEBHOOK_SECRET=any long random text
+ADMIN_KEY=any long random text
+PAYMENT_PROVIDER=fake
+PAYSTACK_SECRET_KEY=only needed if the provider is paystack
 ```
 
+4. Start Redis: `sudo service redis-server start`
+5. Start the API: `uv run fastapi dev src/ticketing_api/main.py`
+6. Open http://127.0.0.1:8000/docs
+
+**Paying without Paystack:** put the payment's reference and amount in `fake_gateway.py`, then run `uv run python fake_gateway.py`.
+
+**Paying with Paystack (Test Mode):** set `PAYMENT_PROVIDER=paystack`. To receive webhooks, the API needs a public address, such as a Cloudflare tunnel.
+
 ## 3. How a booking works
-1. **Setup:** An admin creates the event and its seats using the `X-Admin-Key` header.
-2. **Hold:** The customer books seats and Redis holds them for 5 minutes, returning an `X-Hold-Token`.
-3. **Payment:** The customer starts payment using `X-Hold-Token` and an `Idempotency-Key`.
+1. **Setup:** An admin creates the event and seats using the `X-Admin-Key` header.
+2. **Hold:** The customer books seats. Redis holds them for 5 minutes, and the reply contains a `hold_token`.
+3. **Payment:** The customer starts a payment with the `X-Hold-Token` and `Idempotency-Key` headers. With Paystack, the reply includes a `payment_url`.
 4. **Webhook:** The payment company calls `POST /webhooks/payments` with a signed `charge.success` message.
-5. **Confirmed:** The API verifies the message and marks the payment `SUCCESS`, booking `CONFIRMED`, and seats `BOOKED`.
+5. **Confirmed:** The payment becomes `SUCCESS`, the booking `CONFIRMED` and the seats `BOOKED`.
+6. **Expired:** If nobody pays in 5 minutes, the seats become available again.
+7. **Late payment:** If the seats are still free, the booking is confirmed. Otherwise, the payment is marked `REFUND_NEEDED`.
+8. **Repeated webhook:** It is ignored, because the payment is no longer `PENDING`.
+9. **Missed webhook:** `POST /bookings/{booking_id}/payments/{reference}/check` asks Paystack whether the customer paid.
 
 ## 4. Why I built it this way
-- **Why lock the seats, and why always in the same order?** Locking prevents two people from updating the same seat together; sorting by ID prevents deadlocks where Ama locks seat 1 waiting for 2 while Kofi locks 2 waiting for 1.
-- **Why are holds in Redis and bookings in PostgreSQL?** Redis supports automatic 5-minute expiry (TTL) and atomic locks, while PostgreSQL stores confirmed records permanently.
-- **What does the idempotency key prevent?** The customer's app sends it so retrying a payment returns the original payment instead of charging them twice.
-- **How do you know a webhook is real?** The payment company signs the raw body with our shared secret using HMAC-SHA512, and our API recomputes and compares the signature without ever sending the secret.
-- **Who gets the seat when a payment arrives late, and why?** The late buyer still gets it if the seat is free in PostgreSQL and unheld in Redis; otherwise, it's marked `REFUND_NEEDED` to protect the new holder.
+- **Why lock the seats, and always in the same order?** Locking stops two people changing the same seat together. The same order prevents deadlocks, where Ama locks seat 1 and waits for 2 while Kofi locks 2 and waits for 1.
+- **Why are holds in Redis and bookings in PostgreSQL?** Redis can delete a hold by itself after 5 minutes (TTL). PostgreSQL stores bookings permanently.
+- **What does the idempotency key prevent?** Retrying a payment returns the original one instead of charging the customer twice.
+- **How do you know a webhook is real?** The payment company signs the message using HMAC-SHA512 and a shared secret. The API works out the signature again and compares them.
+- **Who gets the seat when a payment arrives late?** The late buyer, if the seat is still free. If someone else holds or booked it, they keep it and the late buyer is marked for a refund.
+- **Why do the webhook and the check share one function?** With two copies, changing one and forgetting the other could give customers different answers.
+- **Why save the payment before contacting Paystack?** If the API crashed in between, a customer could pay with a reference we have no record of.
 
 ## 5. Proof
-Run the 20-buyer concurrency test:
+With the API running, set `EVENT_ID`, `SEAT_A` and `SEAT_B` in `race.py` to free seats, then run:
+
 ```bash
 uv run python race.py
 ```
-Result:
+
+20 buyers, one winner:
+
 ```text
 Counter({409: 19, 201: 1})
 ```
 
 ## 6. What it doesn't do yet
-- **Simulated payments:** Uses `fake_gateway.py` instead of a live payment provider.
-- **Email notifications:** No automated emails are sent to customers for booking confirmations or updates.
-- **Manual refunds:** Unfulfillable payments are only marked `REFUND_NEEDED` for an admin to send.
-- **No customer login:** Uses guest checkout (email + hold token) since most ticket buyers only visit once.
-The trade-off is that if a customer loses her hold_token, she can no longer check her booking status.
-- **No ticket resending:** No endpoint is available to resend tickets to customers.
+- **Real money:** Paystack has only been used in Test Mode.
+- **Automatic refunds:** Payments are marked `REFUND_NEEDED`, and an admin must send the money.
+- **Automatic payment checks:** Someone has to call the check endpoint.
+- **Emails:** Tickets are not emailed or resent.
+- **Customer login:** Most buyers only visit once, so they check out as guests. If they lose their `hold_token`, they can't check their booking.
