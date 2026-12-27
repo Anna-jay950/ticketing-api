@@ -20,3 +20,12 @@ def get_payment_page(email: str, amount: int, reference: str) -> str:
 
 if __name__ == "__main__":
     print(get_payment_page("ama@example.com", 15000, "test-1"))
+
+def check_payment(reference: str) -> dict:
+    reply = httpx.get(
+        f"https://api.paystack.co/transaction/verify/{reference}",
+        headers={"Authorization": f"Bearer {PAYSTACK_SECRET_KEY}"},
+        timeout=10,
+    )
+    reply.raise_for_status()
+    return reply.json()["data"]

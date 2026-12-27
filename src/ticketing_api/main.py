@@ -1,5 +1,5 @@
 import httpx
-from ticketing_api.paystack import PAYMENT_PROVIDER, get_payment_page
+from ticketing_api.paystack import PAYMENT_PROVIDER, get_payment_page, check_payment
 from ticketing_api.admin import admin_only
 from ticketing_api.errors import add_error_handlers
 import json
@@ -240,96 +240,6 @@ def create_payment(
     add_payment_link(payment, booking, session)
     return payment
 
-@app.post("/webhooks/payments")
-def payment_webhook(
-    raw: bytes = Depends(verified_body),
-    session: Session = Depends(get_session),
-):
-    payload = json.loads(raw)
-
-    # Ignore events we don't care about
-    if payload.get("event") != "charge.success":
-        return {"received": True}
-
-    data = payload["data"]
-
-    # Get the payment by reference with a row-level lock
-    payment = session.scalar(
-        select(Payment)
-        .where(Payment.reference == data["reference"])
-        .with_for_update()
-    )
-    if payment is None:
-        raise HTTPException(status_code=404, detail="Payment not found")
-
-    # Verify the amount matches what we expect
-    if data["amount"] != payment.amount:
-        raise HTTPException(status_code=400, detail="Payment amount mismatch")
-
-    # Case A: Same webhook message arrived twice — do nothing
-    if payment.status != "PENDING":
-        logger.info(
-            "webhook_duplicate",
-            extra={
-                "details": {
-                    "booking_id": payment.booking_id,
-                    "reference": payment.reference,
-                }
-            },
-        )
-        return {"received": True}
-
-    # Lock the booking, then lock its seats in a consistent order
-    booking = session.get(Booking, payment.booking_id, with_for_update=True)
-    seat_ids = select(BookingSeat.seat_id).where(BookingSeat.booking_id == booking.id)
-    seats = session.scalars(
-        select(Seat)
-        .where(Seat.id.in_(seat_ids))
-        .order_by(Seat.id)
-        .with_for_update()
-    ).all()
-
-    # Cases B & C: Already confirmed, seat already booked, or someone else holds it
-    reason = None
-    if booking.status != "PENDING":
-        reason = "booking_already_closed"
-    elif any(seat.status != "AVAILABLE" for seat in seats):
-        reason = "seat_already_booked"
-    elif held_by_other([seat.id for seat in seats], booking.hold_token_hash):
-        reason = "held_by_other"
-
-    if reason:
-        payment.status = "REFUND_NEEDED"
-        session.commit()
-        logger.warning(
-            "refund_needed",
-            extra={
-                "details": {
-                    "booking_id": booking.id,
-                    "reference": payment.reference,
-                    "reason": reason,
-                }
-            },
-        )
-        return {"received": True}
-
-    # Happy path: confirm payment, booking, and seats together
-    payment.status = "SUCCESS"
-    booking.status = "CONFIRMED"
-    for seat in seats:
-        seat.status = "BOOKED"
-
-    session.commit()
-    logger.info(
-        "booking_confirmed",
-        extra={
-            "details": {
-                "booking_id": booking.id,
-                "reference": payment.reference,
-            }
-        },
-    )
-    return {"received": True}
 
 @app.get("/bookings/{booking_id}")
 def get_booking(
@@ -369,3 +279,161 @@ def add_payment_link(payment: Payment, booking: Booking, session: Session):
         )
     session.commit()
     session.refresh(payment)
+
+def settle_payment(reference: str, amount: int, session: Session):
+    # Get the payment by reference with a row-level lock
+    payment = session.scalar(
+        select(Payment)
+        .where(Payment.reference == reference)
+        .with_for_update()
+    )
+    if payment is None:
+        logger.warning(
+    "payment_rejected",
+    extra={"details": {"reference": reference, "reason": "payment_not_found"}},
+)
+        raise HTTPException(status_code=404, detail="Payment not found")
+
+    # Verify the amount matches what we expect
+    if amount != payment.amount:
+        logger.warning(
+    "payment_rejected",
+    extra={"details": {"reference": reference, "reason": "payment_not_found"}},
+)
+        raise HTTPException(status_code=400, detail="Payment amount mismatch")
+
+    # Case A: Same webhook message arrived twice — do nothing
+    if payment.status != "PENDING":
+        logger.info(
+            "webhook_duplicate",
+            extra={
+                "details": {
+                    "booking_id": payment.booking_id,
+                    "reference": payment.reference,
+                }
+            },
+        )
+        return
+
+    # Lock the booking, then lock its seats in a consistent order
+    booking = session.get(Booking, payment.booking_id, with_for_update=True)
+    seat_ids = select(BookingSeat.seat_id).where(BookingSeat.booking_id == booking.id)
+    seats = session.scalars(
+        select(Seat)
+        .where(Seat.id.in_(seat_ids))
+        .order_by(Seat.id)
+        .with_for_update()
+    ).all()
+
+    # Cases B & C: Determine the exact reason if a refund is needed
+    reason = None
+    if booking.status != "PENDING":
+        reason = "booking_already_closed"
+    elif any(seat.status != "AVAILABLE" for seat in seats):
+        reason = "seat_already_booked"
+    elif held_by_other([seat.id for seat in seats], booking.hold_token_hash):
+        reason = "held_by_other"
+
+    if reason:
+        payment.status = "REFUND_NEEDED"
+        session.commit()
+        logger.warning(
+            "refund_needed",
+            extra={
+                "details": {
+                    "booking_id": booking.id,
+                    "reference": payment.reference,
+                    "reason": reason,
+                }
+            },
+        )
+        return
+
+    # Happy path: confirm payment, booking, and seats together
+    payment.status = "SUCCESS"
+    booking.status = "CONFIRMED"
+    for seat in seats:
+        seat.status = "BOOKED"
+
+    session.commit()
+    logger.info(
+        "booking_confirmed",
+        extra={
+            "details": {
+                "booking_id": booking.id,
+                "reference": payment.reference,
+            }
+        },
+    )
+
+
+@app.post("/webhooks/payments")
+def payment_webhook(
+    raw: bytes = Depends(verified_body),
+    session: Session = Depends(get_session),
+):
+    payload = json.loads(raw)
+
+    # Ignore events we don't care about
+    if payload.get("event") != "charge.success":
+        return {"received": True}
+
+    data = payload["data"]
+    settle_payment(data["reference"], data["amount"], session)
+    return {"received": True}
+
+
+@app.post("/bookings/{booking_id}/payments/{reference}/check")
+def check_booking_payment(
+    booking_id: int,
+    reference: str,
+    hold_token: str = Header(..., alias="X-Hold-Token"),
+    session: Session = Depends(get_session),
+):
+    # 1. Booking exists? (404)  Token correct? (403)
+    booking = session.get(Booking, booking_id)
+    if booking is None:
+        raise HTTPException(status_code=404, detail="Booking not found")
+
+    token_hash = hashlib.sha256(hold_token.encode()).hexdigest()
+    if not booking.hold_token_hash or token_hash != booking.hold_token_hash:
+        raise HTTPException(status_code=403, detail="Invalid hold token")
+
+    # 2. Payment with this reference AND this booking_id? (404)
+    payment = session.scalar(
+        select(Payment).where(
+            Payment.reference == reference,
+            Payment.booking_id == booking_id,
+        )
+    )
+    if payment is None:
+        raise HTTPException(status_code=404, detail="Payment not found")
+
+    # Forget what was just read before waiting on Paystack
+    session.rollback()
+
+    try:
+        data = check_payment(reference)
+    except httpx.HTTPError:
+        logger.error(
+            "paystack_failed",
+            extra={"details": {"reference": reference}},
+        )
+        raise HTTPException(
+            status_code=502, detail="Payment provider unavailable, try again"
+        )
+
+    if data["status"] == "success":
+        settle_payment(reference, data["amount"], session)
+
+    # 3. Fetch the payment again and return its reference and status
+    payment = session.scalar(
+        select(Payment).where(
+            Payment.reference == reference,
+            Payment.booking_id == booking_id,
+        )
+    )
+    return {
+        "reference": payment.reference,
+        "status": payment.status,
+    }
