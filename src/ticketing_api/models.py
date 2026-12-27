@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import DateTime, func, ForeignKey, UniqueConstraint
+from sqlalchemy import DateTime, String, func, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 from ticketing_api.database import Base
 
@@ -73,3 +73,5 @@ class Payment(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+    payment_url: Mapped[str | None] = mapped_column(String, nullable=True)

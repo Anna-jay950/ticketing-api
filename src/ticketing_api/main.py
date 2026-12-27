@@ -1,3 +1,5 @@
+import httpx
+from ticketing_api.paystack import PAYMENT_PROVIDER, get_payment_page
 from ticketing_api.admin import admin_only
 from ticketing_api.errors import add_error_handlers
 import json
@@ -203,6 +205,7 @@ def create_payment(
                 }
             },
         )
+        add_payment_link(existing_payment, booking, session)
         return existing_payment
 
     # 4. Reject if booking isn't PENDING or hold has expired
@@ -217,7 +220,7 @@ def create_payment(
     # 5. Create, save, and return the payment
     payment = Payment(
         booking_id=booking_id,
-        reference=f"pay_{secrets.token_hex(8)}",
+        reference=f"pay-{secrets.token_hex(8)}",
         idempotency_key=idempotency_key,
         amount=booking.total_amount,
     )
@@ -234,6 +237,7 @@ def create_payment(
             }
         },
     )
+    add_payment_link(payment, booking, session)
     return payment
 
 @app.post("/webhooks/payments")
@@ -347,3 +351,21 @@ def get_booking(
         "total_amount": booking.total_amount,
         "expires_at": booking.expires_at,
     }
+
+def add_payment_link(payment: Payment, booking: Booking, session: Session):
+    if payment.payment_url or PAYMENT_PROVIDER != "paystack":
+        return
+    try:
+        payment.payment_url = get_payment_page(
+            booking.customer_email, payment.amount, payment.reference
+        )
+    except httpx.HTTPError:
+        logger.error(
+            "paystack_failed",
+            extra={"details": {"payment_id": payment.id}},
+        )
+        raise HTTPException(
+            status_code=502, detail="Payment provider unavailable, try again"
+        )
+    session.commit()
+    session.refresh(payment)
