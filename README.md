@@ -3,6 +3,15 @@
 ## 1. What it is
 A backend API for booking tickets to events like cinemas, festivals and concerts. Only admins can create events and seats. Customers buy without an account, using their email and a temporary hold token. It solves the **double-booking problem**: when 20 people try to book the same seat at the same moment, only one gets it.
 
+## Live demo
+**Try it here:** https://ticketing-api-76ci.onrender.com/docs
+
+- The first page can take about a minute to load
+- Payments use Paystack **Test Mode**, so no real money is taken.
+- Creating events and seats needs an admin key, which I share privately.
+
+It is hosted on Render: the API runs as a web service, with PostgreSQL for permanent data and Key Value (Redis) for the 5-minute seat holds. Passwords and keys are stored as environment variables on Render, not in this repository.
+
 ## 2. How to run it
 You need **Python 3.13**, **uv**, **PostgreSQL** and **Redis**.
 
